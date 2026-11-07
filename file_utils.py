@@ -9,20 +9,25 @@ import shutil
 from typing import List, Tuple, Optional
 from utils import is_video_file, get_all_media_folders, get_anime_folder, get_series_folder
 from config import JELLYFIN_CLEANUP_EXTENSIONS
-from episode_naming import EXTRAS_FOLDER_NAME, is_extra_video, is_extras_folder, plan_episode_link_names
+from episode_naming import EXTRAS_FOLDER_NAME, is_extra_video, is_extras_folder, plan_episode_links
 
 
 def _season_link_targets(source_folder: str, episode_files: List[str], main_folder: str,
                          season_folder: str, season_number: int, show_name: str) -> List[Tuple[str, str]]:
-    """Return (source, link) pairs for top-level files: extras go to extras/, episodes get SxxEyy names."""
+    """Return (source, link) pairs for top-level files: extras go to extras/, episodes get SxxEyy names.
+
+    Half episodes such as "10.5" go to Season 00 as specials.
+    """
     extras_folder = os.path.join(main_folder, EXTRAS_FOLDER_NAME)
     episode_sources = [os.path.join(source_folder, f) for f in episode_files if not is_extra_video(f)]
-    link_names = plan_episode_link_names(episode_sources, show_name, season_number)
+    plans = plan_episode_links({season_number: episode_sources}, show_name)
     pairs = []
     for episode_file in episode_files:
         source_file = os.path.join(source_folder, episode_file)
-        if source_file in link_names:
-            pairs.append((source_file, os.path.join(season_folder, link_names[source_file])))
+        if source_file in plans:
+            link_season, link_name = plans[source_file]
+            link_folder = season_folder if link_season == season_number else os.path.join(main_folder, f"Season {link_season:02d}")
+            pairs.append((source_file, os.path.join(link_folder, link_name)))
         else:
             pairs.append((source_file, os.path.join(extras_folder, episode_file)))
     return pairs

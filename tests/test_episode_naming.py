@@ -9,7 +9,7 @@ from episode_naming import (
     is_extra_video,
     is_extras_folder,
     is_specials_name,
-    plan_episode_link_names,
+    plan_episode_links,
     season_number_in_name,
 )
 from torrent_manager import TorrentManager
@@ -17,6 +17,11 @@ from torrent_manager import TorrentManager
 
 def edgerunners_files() -> list[str]:
     return [f"Cyberpunk Edgerunners 2 - {number:02d} [2160p WEB-DL DV HDR10].mkv" for number in range(1, 11)]
+
+
+def elfen_lied_files() -> list[str]:
+    numbers = [f"{number:02d}" for number in range(1, 14)] + ["10.5"]
+    return [f"[Winter] Elfen Lied {number} [BDrip 1280x720 x264 AC-3].mkv" for number in numbers]
 
 
 class EpisodeNumberTests(unittest.TestCase):
@@ -44,19 +49,43 @@ class EpisodeNumberTests(unittest.TestCase):
     def test_unknown_single_file_keeps_none(self):
         self.assertIsNone(detect_episode_numbers(["Kaiju No 8.mkv"])["Kaiju No 8.mkv"])
 
+    def test_half_episode_does_not_hide_the_other_numbers(self):
+        numbers = detect_episode_numbers(elfen_lied_files())
+        self.assertEqual(numbers[elfen_lied_files()[0]], 1)
+        self.assertEqual(numbers[elfen_lied_files()[12]], 13)
+        self.assertEqual(numbers[elfen_lied_files()[13]], 10.5)
+
+    def test_half_episode_styles(self):
+        for file_name in ("Show - 10.5 [1080p].mkv", "Show Ep 10.5.mkv"):
+            with self.subTest(file_name=file_name):
+                self.assertEqual(detect_episode_numbers([file_name])[file_name], 10.5)
+
+    def test_dotted_resolution_is_not_a_half_episode(self):
+        files = [f"Show.Name.{number:02d}.1080p.WEB.mkv" for number in (1, 2)]
+        self.assertEqual([detect_episode_numbers(files)[name] for name in files], [1, 2])
+
     def test_link_names_use_show_and_season(self):
         sources = [os.path.join("D:\\Torrents", "Edgerunners 2", name) for name in edgerunners_files()]
-        names = plan_episode_link_names(sources, "Cyberpunk  Edgerunners 2", 1)
-        self.assertEqual(names[sources[0]], "Cyberpunk Edgerunners 2 S01E01.mkv")
-        self.assertEqual(names[sources[9]], "Cyberpunk Edgerunners 2 S01E10.mkv")
+        plans = plan_episode_links({1: sources}, "Cyberpunk  Edgerunners 2")
+        self.assertEqual(plans[sources[0]], (1, "Cyberpunk Edgerunners 2 S01E01.mkv"))
+        self.assertEqual(plans[sources[9]], (1, "Cyberpunk Edgerunners 2 S01E10.mkv"))
+
+    def test_half_episode_becomes_next_free_special(self):
+        folder = os.path.join("D:\\Torrents", "Elfen Lied")
+        sources = [os.path.join(folder, name) for name in elfen_lied_files()]
+        special = os.path.join(folder, "Specials", "Elfen Lied - 01.mkv")
+        plans = plan_episode_links({1: sources, 0: [special]}, "Elfen Lied")
+        self.assertEqual(plans[sources[9]], (1, "Elfen Lied S01E10.mkv"))
+        self.assertEqual(plans[sources[13]], (0, "Elfen Lied S00E02.mkv"))
+        self.assertEqual(plans[special], (0, "Elfen Lied S00E01.mkv"))
 
     def test_duplicate_episode_numbers_keep_release_names(self):
         sources = [
             os.path.join("D:\\Torrents", "A", "Show - 01.mkv"),
             os.path.join("D:\\Torrents", "B", "Other - 01.mkv"),
         ]
-        names = plan_episode_link_names(sources, "Show", 0)
-        self.assertEqual(names, {source: os.path.basename(source) for source in sources})
+        plans = plan_episode_links({0: sources}, "Show")
+        self.assertEqual(plans, {source: (0, os.path.basename(source)) for source in sources})
 
 
 class NameClassTests(unittest.TestCase):
@@ -152,6 +181,13 @@ class TorrentSortTests(unittest.TestCase):
         download = self.make_torrent("Spy x Family", [os.path.join("Spy x Family", "Spy x Family - 01.mkv")])
         targets = self.sort("SPY x FAMILY", download)
         self.assertEqual(targets[os.path.join("Spy x Family", "Spy x Family - 01.mkv")], os.path.join("Season 01", "SPY x FAMILY S01E01.mkv"))
+
+    def test_elfen_lied_half_episode_goes_to_specials(self):
+        download = self.make_torrent("Elfen Lied [BD] [720p]", elfen_lied_files())
+        targets = self.sort("Elfen Lied", download)
+        self.assertEqual(targets[elfen_lied_files()[2]], os.path.join("Season 01", "Elfen Lied S01E03.mkv"))
+        self.assertEqual(targets[elfen_lied_files()[13]], os.path.join("Season 00", "Elfen Lied S00E01.mkv"))
+        self.assertEqual(len(set(targets.values())), 14)
 
     def test_torrent_folder_season_is_used_when_files_have_none(self):
         download = self.make_torrent("Frieren S02 [1080p]", ["Frieren - 01.mkv", "Frieren - 02.mkv"])

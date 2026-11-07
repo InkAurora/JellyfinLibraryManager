@@ -25,7 +25,7 @@ from episode_naming import (
     is_extra_video,
     is_extras_folder,
     is_specials_name,
-    plan_episode_link_names,
+    plan_episode_links,
     season_number_in_name,
 )
 
@@ -378,12 +378,19 @@ class TorrentManager:
                 season_by_folder[best_folder] = best_season
                 folder_map.setdefault(best_folder, []).append({'source': file_path, 'target': os.path.join(best_folder, file)})
         # Give episodes clean SxxEyy names; keep the release name as the fallback.
+        # Half episodes such as "10.5" move to Season 00 as specials.
+        entry_by_source = {}
+        sources_by_season: Dict[int, List[str]] = {}
         for folder, season_number in season_by_folder.items():
-            files = folder_map[folder]
-            link_names = plan_episode_link_names([entry['source'] for entry in files], media_title, season_number)
-            for entry in files:
-                entry['fallback_target'] = entry['target']
-                entry['target'] = os.path.join(folder, link_names[entry['source']])
+            for entry in folder_map.pop(folder):
+                entry_by_source[entry['source']] = entry
+                sources_by_season.setdefault(season_number, []).append(entry['source'])
+        for source, (season_number, link_name) in plan_episode_links(sources_by_season, media_title).items():
+            season_folder = os.path.join(library_main_folder, f'Season {season_number:02d}')
+            entry = entry_by_source[source]
+            entry['fallback_target'] = os.path.join(season_folder, os.path.basename(source))
+            entry['target'] = os.path.join(season_folder, link_name)
+            folder_map.setdefault(season_folder, []).append(entry)
         # Build file_structure
         for folder, files in folder_map.items():
             file_structure['folders'].append({'path': folder, 'files': files})

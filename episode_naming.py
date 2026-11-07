@@ -4,23 +4,30 @@ Episode naming helpers for the Jellyfin Library Manager.
 Jellyfin guesses episode numbers from file names. Release names such as
 "Cyberpunk Edgerunners 2 - 01" make it pick the number in the show title,
 so library links get a clean "Show S01E01.mkv" name when the episode number
-is certain, and keep the release name when it is not.
+is certain, and keep the release name when it is not. Half episodes such as
+"10.5" are specials, so they get a Season 00 name.
 """
 
 import os
 import re
 from collections import Counter
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple, Union
 from config import VIDEO_EXTENSIONS
 
 EXTRAS_FOLDER_NAME = "extras"
 
+# An episode number is an int, or a float for half episodes such as 10.5.
+EpisodeNumber = Union[int, float]
+
+_EPISODE_DIGITS = r'(\d{1,4}(?:\.\d)?)'
 _BRACKETED = re.compile(r'\[[^\]]*\]|\([^)]*\)|\{[^}]*\}')
 _SEASON_EPISODE = re.compile(r'(?<![a-z0-9])s(\d{1,2})[ ._-]?e(\d{1,4})(?!\d)', re.IGNORECASE)
 _CROSS_EPISODE = re.compile(r'(?<![a-z0-9])(\d{1,2})x(\d{2,3})(?!\d)', re.IGNORECASE)
-_TAGGED_EPISODE = re.compile(r'(?<![a-z0-9])(?:episode|ep|e(?=\d))[ ._-]*(\d{1,4})(?:v\d{1,2})?(?![a-z0-9]|\.\d)', re.IGNORECASE)
-_DASH_EPISODE = re.compile(r'(?<= - )(\d{1,4})(?:v\d{1,2})?(?![a-z0-9]|\.\d)', re.IGNORECASE)
-_NUMBER_TOKEN = re.compile(r'(?<![a-z0-9])(\d{1,4})(?:v\d{1,2})?(?![a-z0-9])', re.IGNORECASE)
+_TAGGED_EPISODE = re.compile(
+    rf'(?<![a-z0-9])(?:episode|ep|e(?=\d))[ ._-]*{_EPISODE_DIGITS}(?:v\d{{1,2}})?(?![a-z0-9]|\.\d)', re.IGNORECASE
+)
+_DASH_EPISODE = re.compile(rf'(?<= - ){_EPISODE_DIGITS}(?:v\d{{1,2}})?(?![a-z0-9]|\.\d)', re.IGNORECASE)
+_NUMBER_TOKEN = re.compile(rf'(?<![a-z0-9]){_EPISODE_DIGITS}(?:v\d{{1,2}})?(?![a-z0-9])', re.IGNORECASE)
 _SEASON_WORD = re.compile(
     r'(?<![a-z0-9])(?:season[ ._-]?(\d{1,2})|s(\d{1,2})(?=e\d|[^a-z0-9]|$)|(\d{1,2})(?:st|nd|rd|th)[ ._-]?season)(?!\d)',
     re.IGNORECASE,
@@ -87,15 +94,21 @@ def season_number_in_name(name: str) -> Optional[int]:
     return None
 
 
-def _explicit_episode(stem: str) -> Optional[int]:
+def _episode_number(text: str) -> EpisodeNumber:
+    """Parse "07" as 7 and "10.5" as 10.5."""
+    value = float(text)
+    return int(value) if value.is_integer() else value
+
+
+def _explicit_episode(stem: str) -> Optional[EpisodeNumber]:
     for pattern, group in ((_SEASON_EPISODE, 2), (_CROSS_EPISODE, 2), (_TAGGED_EPISODE, 1), (_DASH_EPISODE, 1)):
         match = pattern.search(stem)
         if match:
-            return int(match.group(group))
+            return _episode_number(match.group(group))
     return None
 
 
-def _varying_position(token_lists: List[List[int]]) -> Optional[int]:
+def _varying_position(token_lists: List[List[EpisodeNumber]]) -> Optional[int]:
     """Find the first number position that differs between files, if each file has its own value."""
     shortest = min(len(tokens) for tokens in token_lists)
     for position in range(shortest):
@@ -106,7 +119,7 @@ def _varying_position(token_lists: List[List[int]]) -> Optional[int]:
     return None
 
 
-def detect_episode_numbers(file_names: List[str]) -> Dict[str, Optional[int]]:
+def detect_episode_numbers(file_names: List[str]) -> Dict[str, Optional[EpisodeNumber]]:
     """Detect episode numbers for files from one source folder. Unknown numbers stay None."""
     stems = {file_name: _clean_stem(file_name) for file_name in file_names}
     numbers = {file_name: _explicit_episode(stem) for file_name, stem in stems.items()}
@@ -114,7 +127,7 @@ def detect_episode_numbers(file_names: List[str]) -> Dict[str, Optional[int]]:
     pending = [file_name for file_name in file_names if numbers[file_name] is None]
     if len(pending) > 1:
         token_lists = {
-            file_name: [int(token) for token in _NUMBER_TOKEN.findall(stems[file_name])]
+            file_name: [_episode_number(token) for token in _NUMBER_TOKEN.findall(stems[file_name])]
             for file_name in pending
         }
         position = _varying_position(list(token_lists.values()))
@@ -124,25 +137,48 @@ def detect_episode_numbers(file_names: List[str]) -> Dict[str, Optional[int]]:
     return numbers
 
 
-def plan_episode_link_names(source_paths: List[str], show_title: str, season_number: int) -> Dict[str, str]:
-    """Map each episode source path to its library link name inside one season folder."""
-    episode_by_path: Dict[str, Optional[int]] = {}
-    paths_by_folder: Dict[str, List[str]] = {}
-    for source_path in source_paths:
-        paths_by_folder.setdefault(os.path.dirname(source_path), []).append(source_path)
-    for folder_paths in paths_by_folder.values():
-        numbers = detect_episode_numbers([os.path.basename(path) for path in folder_paths])
-        for path in folder_paths:
-            episode_by_path[path] = numbers[os.path.basename(path)]
+def plan_episode_links(sources_by_season: Dict[int, List[str]], show_title: str) -> Dict[str, Tuple[int, str]]:
+    """Map each episode source path to its (season number, library link name).
 
-    episode_counts = Counter(number for number in episode_by_path.values() if number is not None)
+    Half episodes such as "10.5" move to Season 00 and get the next free
+    special number. Files with an unknown or shared number keep their release name.
+    """
+    season_by_path: Dict[str, int] = {}
+    episode_by_path: Dict[str, Optional[EpisodeNumber]] = {}
+    for season_number, source_paths in sources_by_season.items():
+        paths_by_folder: Dict[str, List[str]] = {}
+        for source_path in source_paths:
+            season_by_path[source_path] = season_number
+            paths_by_folder.setdefault(os.path.dirname(source_path), []).append(source_path)
+        for folder_paths in paths_by_folder.values():
+            numbers = detect_episode_numbers([os.path.basename(path) for path in folder_paths])
+            for path in folder_paths:
+                episode_by_path[path] = numbers[os.path.basename(path)]
+
+    half_episodes = sorted(
+        (path for path, number in episode_by_path.items() if isinstance(number, float)),
+        key=lambda path: (season_by_path[path], episode_by_path[path], path),
+    )
+    used_specials = [
+        number for path, number in episode_by_path.items()
+        if season_by_path[path] == 0 and isinstance(number, int)
+    ]
+    next_special = max(used_specials, default=0) + 1
+    for path in half_episodes:
+        season_by_path[path] = 0
+        episode_by_path[path] = next_special
+        next_special += 1
+
+    episode_counts = Counter(
+        (season_by_path[path], number) for path, number in episode_by_path.items() if number is not None
+    )
     show_name = ' '.join(show_title.split())
-    link_names = {}
-    for source_path in source_paths:
+    plans: Dict[str, Tuple[int, str]] = {}
+    for source_path, season_number in season_by_path.items():
         episode = episode_by_path[source_path]
-        if episode is None or episode_counts[episode] > 1 or not show_name:
-            link_names[source_path] = os.path.basename(source_path)
+        if episode is None or episode_counts[(season_number, episode)] > 1 or not show_name:
+            plans[source_path] = (season_number, os.path.basename(source_path))
             continue
         extension = os.path.splitext(source_path)[1]
-        link_names[source_path] = f"{show_name} S{season_number:02d}E{episode:02d}{extension}"
-    return link_names
+        plans[source_path] = (season_number, f"{show_name} S{season_number:02d}E{episode:02d}{extension}")
+    return plans
