@@ -12,6 +12,7 @@ import re
 import shutil
 import threading
 import time
+import xml.etree.ElementTree as ElementTree
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -127,12 +128,41 @@ def _season_status(target_path: str) -> str:
     return "ok"
 
 
+def _read_movie_nfo(symlink_path: str) -> Dict[str, str]:
+    """Return title and year from the .nfo file that Jellyfin saves next to a movie."""
+    folder = os.path.dirname(symlink_path)
+    for nfo_path in (os.path.join(folder, "movie.nfo"), os.path.splitext(symlink_path)[0] + ".nfo"):
+        try:
+            root = ElementTree.parse(nfo_path).getroot()
+        except (OSError, ElementTree.ParseError, ValueError):
+            continue
+        title = (root.findtext("title") or "").strip()
+        if title:
+            return {"title": title, "year": (root.findtext("year") or "").strip()}
+    return {}
+
+
+def _movie_metadata(symlink_path: str) -> Dict[str, str]:
+    """Return the metadata picked for the torrent, else the metadata Jellyfin found."""
+    metadata = _load_track_file(symlink_path).get("media_metadata")
+    if isinstance(metadata, dict):
+        title = str(metadata.get("title") or "").strip()
+        if title:
+            return {"title": title, "year": str(metadata.get("year") or "").strip()}
+    return _read_movie_nfo(symlink_path)
+
+
 def _movie_payload(movie: Tuple[str, str, str]) -> Dict[str, Any]:
     name, symlink_path, target_path = movie
     library_path = os.path.dirname(symlink_path) if os.path.isfile(symlink_path) or os.path.islink(symlink_path) else symlink_path
     status = "ok" if os.path.islink(symlink_path) and target_path not in {"BROKEN LINK", "NO_SYMLINKS"} else "broken"
+    metadata = _movie_metadata(symlink_path)
+    file_path = symlink_path if target_path in {"BROKEN LINK", "NO_SYMLINKS"} else target_path
     return {
         "name": name,
+        "title": metadata.get("title", ""),
+        "year": metadata.get("year", ""),
+        "file_name": os.path.basename(file_path),
         "path": library_path,
         "symlink_path": symlink_path,
         "target_path": target_path,
