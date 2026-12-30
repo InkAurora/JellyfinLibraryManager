@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import threading
+import time
 from datetime import datetime
 from typing import Dict, List, Optional, Any
 from config import ANIME_FOLDER, MEDIA_FOLDERS, NOTIFICATION_RETENTION_HOURS, SERIES_FOLDER
@@ -73,6 +74,29 @@ def _get_default_storage_path(filename: str) -> str:
     return destination
 
 
+def _write_text_durably(path: str, text: str) -> None:
+    """Replace a file so that a crash leaves either the old or the new content.
+
+    The data is flushed to disk before the rename. Without that, a power loss or
+    a system crash can leave a file with the right size but only zero bytes.
+    """
+    temp_path = f"{path}.tmp"
+    with open(temp_path, 'w', encoding='utf-8') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+
+    for attempt in range(5):
+        try:
+            os.replace(temp_path, path)
+            return
+        except PermissionError:
+            # Windows refuses the rename while another program has the file open.
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
+
+
 class TorrentDatabase:
     """Class to manage the torrent tracking database."""
     
@@ -95,17 +119,50 @@ class TorrentDatabase:
                 continue
         return max_id + 1
     
+    @property
+    def backup_path(self) -> str:
+        """Second copy of the database, used when the main file is unreadable."""
+        return f"{self.db_path}.bak"
+
+    @staticmethod
+    def _read_database_file(path: str) -> Dict[str, Any]:
+        """Read one database file. Raises ValueError when its content is damaged."""
+        with open(path, 'r', encoding='utf-8') as f:
+            db_data = json.load(f)
+        if not isinstance(db_data, dict) or not isinstance(db_data.get("torrents"), list):
+            raise ValueError("not a torrent database")
+        return db_data
+
     def load(self) -> Dict[str, Any]:
-        """Load the torrent database from file."""
+        """Load the torrent database from file, or from its backup when the file is damaged."""
         with _db_file_lock:
+            damaged = False
             try:
-                if os.path.exists(self.db_path):
-                    with open(self.db_path, 'r', encoding='utf-8') as f:
-                        return json.load(f)
-                return {"torrents": [], "last_updated": None}
+                return self._read_database_file(self.db_path)
+            except FileNotFoundError:
+                pass
             except Exception as e:
+                damaged = isinstance(e, ValueError)
                 print(f"⚠️  Warning: Could not load torrent database: {e}")
-                return {"torrents": [], "last_updated": None}
+
+            try:
+                db_data = self._read_database_file(self.backup_path)
+                print("⚠️  Warning: Using the backup copy of the torrent database.")
+                return db_data
+            except FileNotFoundError:
+                pass
+            except Exception as e:
+                print(f"⚠️  Warning: Could not load torrent database backup: {e}")
+
+            if damaged:
+                # Keep the damaged file for recovery; the next save would overwrite it.
+                damaged_path = f"{self.db_path}.damaged-{datetime.now():%Y%m%d-%H%M%S}"
+                try:
+                    os.replace(self.db_path, damaged_path)
+                    print(f"⚠️  Warning: Moved the damaged torrent database to {damaged_path}")
+                except OSError as e:
+                    print(f"⚠️  Warning: Could not move the damaged torrent database: {e}")
+            return {"torrents": [], "last_updated": None}
     
     def save(self, db_data: Dict[str, Any]) -> bool:
         """Save the torrent database to file."""
@@ -115,12 +172,17 @@ class TorrentDatabase:
                 os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
                 
                 db_data["last_updated"] = datetime.now().isoformat()
-                with open(self.db_path, 'w', encoding='utf-8') as f:
-                    json.dump(db_data, f, indent=2, ensure_ascii=False)
-                return True
+                text = json.dumps(db_data, indent=2, ensure_ascii=False)
+                _write_text_durably(self.db_path, text)
             except Exception as e:
                 print(f"❌ Error saving torrent database: {e}")
                 return False
+
+            try:
+                _write_text_durably(self.backup_path, text)
+            except Exception as e:
+                print(f"⚠️  Warning: Could not save torrent database backup: {e}")
+            return True
     
     def add_torrent(self, torrent_info: Dict[str, Any]) -> Optional[int]:
         """Add a torrent to the tracking database."""
